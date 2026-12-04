@@ -1079,7 +1079,18 @@ impl FlatFileProver {
                 self.sync_for_shutdown()?;
                 return Ok(());
             }
-            self.sync_to_tip()?;
+            if let Err(error) = self.sync_to_tip() {
+                if error.is::<bitcoincore_rpc::Error>() {
+                    warn!("RPC is unusable; flushing completed work before shutdown: {error:#}");
+                    self.sync_for_shutdown().with_context(|| {
+                        format!("clean shutdown failed after RPC failure: {error:#}")
+                    })?;
+                    info!("Clean shutdown complete at height={}", self.height);
+                }
+                // An orderly shutdown still reports the unavailable upstream to the
+                // operator. Non-RPC failures retain the journal's recovery semantics.
+                return Err(error);
+            }
             std::thread::sleep(std::time::Duration::from_secs(10));
         }
     }
@@ -1090,10 +1101,7 @@ impl FlatFileProver {
         loop {
             let core_tip = self.rpc.get_block_count()? as u32;
             let active = self.height <= core_tip
-                && self
-                    .rpc
-                    .get_block_hash(self.height as u64)
-                    .is_ok_and(|hash| hash == self.tip_hash);
+                && self.rpc.get_block_hash(self.height as u64)? == self.tip_hash;
             if active {
                 break;
             }
@@ -1932,6 +1940,7 @@ mod tests {
 
     struct FixtureChain {
         blocks: Mutex<Vec<Block>>,
+        rpc_failure_height: Mutex<Option<u64>>,
     }
 
     impl Blockchain for FixtureChain {
@@ -1969,6 +1978,12 @@ mod tests {
         }
 
         fn get_block_hash(&self, height: u64) -> anyhow::Result<BlockHash> {
+            if *self.rpc_failure_height.lock() == Some(height) {
+                return Err(bitcoincore_rpc::Error::Io(
+                    std::io::ErrorKind::ConnectionRefused.into(),
+                ))
+                .context("fixture RPC unavailable");
+            }
             self.blocks
                 .lock()
                 .get(height as usize)
@@ -2082,6 +2097,7 @@ mod tests {
                 root,
                 chain: Arc::new(FixtureChain {
                     blocks: Mutex::new(blocks),
+                    rpc_failure_height: Mutex::new(None),
                 }),
             }
         }
@@ -2284,6 +2300,71 @@ mod tests {
                 expected
             );
         }
+        reopened.sync_for_shutdown().unwrap();
+    }
+
+    #[test]
+    fn rpc_shutdown_publishes_partial_work_without_rolling_back_or_replaying() {
+        // Failure while checking the active tip must not look like a reorg.
+        // Failure fetching the next block must preserve the completed partial window.
+        for failing_height in [4, 5] {
+            let fixture = PersistenceFixture::new();
+            let (mut prover, proofs, index, notifications) = fixture.open();
+            prover.prove_range_inner(2, 4).unwrap();
+            let roots = pollard_stump_roots(&prover.pollard);
+            assert_eq!(index.load_height().unwrap(), 1);
+            *fixture.chain.rpc_failure_height.lock() = Some(failing_height);
+
+            let error = prover.keep_up().unwrap_err();
+            assert!(error.is::<bitcoincore_rpc::Error>());
+            assert_eq!(prover.height, 4);
+            assert_eq!(index.load_height().unwrap(), 4);
+            assert!(prover.pending_apply.is_empty());
+            assert_eq!(pollard_stump_roots(&prover.pollard), roots);
+            *fixture.chain.rpc_failure_height.lock() = None;
+            for height in 2..=4 {
+                let hash = fixture.chain.get_block_hash(height).unwrap();
+                assert_eq!(notifications.try_recv().unwrap(), hash);
+                assert!(proofs
+                    .get(&index.get_index(hash).unwrap().unwrap())
+                    .is_some());
+            }
+            drop(prover);
+            drop(proofs);
+            drop(index);
+
+            let (mut reopened, _, _, _) = fixture.open();
+            assert!(!reopened.journal.lock().needs_replay());
+            assert_eq!(reopened.height, 4);
+            assert_eq!(pollard_stump_roots(&reopened.pollard), roots);
+            reopened.sync_for_shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn rpc_shutdown_does_not_certify_failed_persistence() {
+        let fixture = PersistenceFixture::new();
+        let (mut prover, proofs, index, _) = fixture.open();
+        prover.prove_range_inner(2, 4).unwrap();
+        *fixture.chain.rpc_failure_height.lock() = Some(5);
+        *prover.persistence.hook.lock() = Some(Arc::new(|stage, _| {
+            if stage == "state_flush" {
+                anyhow::bail!("injected storage failure");
+            }
+            Ok(())
+        }));
+
+        let error = prover.keep_up().unwrap_err();
+        assert!(format!("{error:#}").contains("injected storage failure"));
+        assert!(!fixture.root.join("journal.clean").exists());
+        drop(prover);
+        drop(proofs);
+        drop(index);
+        *fixture.chain.rpc_failure_height.lock() = None;
+
+        let (mut reopened, _, _, _) = fixture.open();
+        assert!(reopened.journal.lock().needs_replay());
+        assert_eq!(reopened.height, 4);
         reopened.sync_for_shutdown().unwrap();
     }
 
