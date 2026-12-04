@@ -47,6 +47,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fmt::Display;
+use std::io::IoSlice;
 use std::io::Read;
 use std::io::Write;
 use std::net::IpAddr;
@@ -131,6 +132,9 @@ const READ_BUFFER_SIZE: usize = 64 * 1_024;
 const MAX_READ_BYTES_PER_EVENT: usize = 256 * 1_024;
 /// Bound output work even when the socket can accept an entire getdata batch.
 const MAX_WRITE_BYTES_PER_EVENT: usize = 256 * 1_024;
+/// Attempt socket writes while producing a batch, before the output cap is hit.
+const WRITE_FLUSH_THRESHOLD: usize = 64 * 1_024;
+const MAX_WRITE_SLICES: usize = 64;
 const MAX_PACKET_SIZE: usize = 4_000_014;
 /// Largest inbound encrypted packet accepted by the request server.
 const MAX_INBOUND_PACKET_SIZE: usize = 256 * 1_024;
@@ -832,8 +836,10 @@ impl Worker {
         let Some(connection) = self.peers.get_mut(&token) else {
             return Ok(());
         };
-        let interest = if connection.peer.wants_write() {
+        let interest = if connection.peer.read_paused() {
             Interest::WRITABLE
+        } else if connection.peer.wants_write() {
+            Interest::READABLE | Interest::WRITABLE
         } else {
             Interest::READABLE
         };
@@ -1067,6 +1073,62 @@ enum HandshakeState {
     },
 }
 
+/// A ring of contiguous packets: BIP324 encrypts directly into each allocation.
+/// Partial writes advance the front offset; queued ciphertext is never compacted.
+#[derive(Default)]
+struct WriteBuffer {
+    packets: VecDeque<Vec<u8>>,
+    front_offset: usize,
+    pending_bytes: usize,
+}
+
+impl WriteBuffer {
+    fn len(&self) -> usize {
+        self.pending_bytes
+    }
+
+    fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
+    fn push(&mut self, packet: Vec<u8>) {
+        debug_assert!(!packet.is_empty());
+        debug_assert!(packet.len() <= MAX_WRITE_BUFFER_SIZE - self.pending_bytes);
+        self.pending_bytes += packet.len();
+        self.packets.push_back(packet);
+    }
+
+    fn write(&mut self, stream: &mut impl Write, budget: usize) -> std::io::Result<usize> {
+        let mut slices = [IoSlice::new(&[]); MAX_WRITE_SLICES];
+        let mut count = 0;
+        let mut remaining = budget;
+        for (index, packet) in self.packets.iter().take(MAX_WRITE_SLICES).enumerate() {
+            let offset = if index == 0 { self.front_offset } else { 0 };
+            let len = (packet.len() - offset).min(remaining);
+            slices[count] = IoSlice::new(&packet[offset..offset + len]);
+            count += 1;
+            remaining -= len;
+            if remaining == 0 {
+                break;
+            }
+        }
+        let written = stream.write_vectored(&slices[..count])?;
+        self.pending_bytes -= written;
+        let mut remaining = written;
+        while remaining > 0 {
+            let available = self.packets.front().unwrap().len() - self.front_offset;
+            if remaining < available {
+                self.front_offset += remaining;
+                break;
+            }
+            remaining -= available;
+            self.packets.pop_front();
+            self.front_offset = 0;
+        }
+        Ok(written)
+    }
+}
+
 /// Per-connection transport, parser, rate-limit, and output state.
 ///
 /// `Peer` never blocks on socket I/O. It owns partial input and output buffers
@@ -1083,22 +1145,26 @@ struct Peer {
     inbound: Option<InboundCipher>,
     outbound: Option<OutboundCipher>,
     packet_size: Option<usize>,
-    /// At most one bounded getdata batch; input pauses until output drains.
+    /// At most one bounded getdata batch; materialized one response at a time.
     pending_inventory: VecDeque<Inventory>,
     pending_announcement: Option<BlockHash>,
+    /// Only the current response, or version + verack, may await output capacity.
+    /// Stop dispatching requests until these payloads have been encrypted.
+    pending_payloads: VecDeque<Vec<u8>>,
     rate_limiter: MessageRateLimiter,
     read_buffer: Vec<u8>,
     read_position: usize,
-    write_buffer: Vec<u8>,
-    write_position: usize,
+    write_buffer: WriteBuffer,
 }
 
 impl Peer {
     fn new(context: WorkerContext) -> Result<Self, PeerError> {
         let handshake = Handshake::<Initialized>::new(context.magic.to_bytes(), Role::Responder)?;
         let key_size = Handshake::<Initialized>::send_key_len(None);
-        let mut write_buffer = vec![0; key_size];
-        let handshake: Handshake<SentKey<'static>> = handshake.send_key(None, &mut write_buffer)?;
+        let mut key = vec![0; key_size];
+        let handshake: Handshake<SentKey<'static>> = handshake.send_key(None, &mut key)?;
+        let mut write_buffer = WriteBuffer::default();
+        write_buffer.push(key);
         let now = Instant::now();
         Ok(Self {
             connected_at: now,
@@ -1112,11 +1178,11 @@ impl Peer {
             packet_size: None,
             pending_inventory: VecDeque::new(),
             pending_announcement: None,
+            pending_payloads: VecDeque::new(),
             rate_limiter: MessageRateLimiter::new(now),
             read_buffer: Vec::new(),
             read_position: 0,
             write_buffer,
-            write_position: 0,
         })
     }
 
@@ -1177,8 +1243,10 @@ impl Peer {
     fn on_readable(&mut self, stream: &mut TcpStream) -> Result<(), PeerError> {
         let mut buffer = [0; READ_BUFFER_SIZE];
         let mut bytes_read = 0;
-        while bytes_read < MAX_READ_BYTES_PER_EVENT {
-            if self.is_established() && self.wants_write() {
+        let mut write_budget = MAX_WRITE_BYTES_PER_EVENT;
+        loop {
+            self.process_input(stream, &mut write_budget)?;
+            if self.read_paused() || bytes_read == MAX_READ_BYTES_PER_EVENT {
                 return Ok(());
             }
             let remaining = MAX_READ_BYTES_PER_EVENT - bytes_read;
@@ -1188,7 +1256,6 @@ impl Peer {
                 Ok(read) => {
                     bytes_read += read;
                     self.read_buffer.extend_from_slice(&buffer[..read]);
-                    self.process_input()?;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     return Ok(());
@@ -1197,16 +1264,20 @@ impl Peer {
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(())
     }
 
-    fn process_input(&mut self) -> Result<(), PeerError> {
+    fn process_input(
+        &mut self,
+        stream: &mut impl Write,
+        write_budget: &mut usize,
+    ) -> Result<(), PeerError> {
         while self.handshake.is_some() {
             if !self.advance_handshake()? {
-                return Ok(());
+                return self.flush_output(stream, write_budget);
             }
         }
-        self.process_messages()
+        self.process_messages(stream, write_budget)?;
+        self.flush_output(stream, write_budget)
     }
 
     /// Advances one or more immediately available handshake transitions.
@@ -1233,9 +1304,9 @@ impl Peer {
 
                 let handshake = handshake.receive_key(remote_key_bytes)?;
                 let version_size = Handshake::<ReceivedKey>::send_version_len(None);
-                let start = self.write_buffer.len();
-                self.write_buffer.resize(start + version_size, 0);
-                let handshake = handshake.send_version(&mut self.write_buffer[start..], None)?;
+                let mut version = vec![0; version_size];
+                let handshake = handshake.send_version(&mut version, None)?;
+                self.write_buffer.push(version);
                 self.handshake = Some(HandshakeState::AwaitingGarbage(handshake));
                 self.compact_read_buffer_fully();
                 Ok(true)
@@ -1376,14 +1447,18 @@ impl Peer {
     /// The inbound cipher is temporarily moved out because each packet mutates
     /// its sequence state. It is restored on both success and error so dropping
     /// the peer remains the only recovery path after a failed packet.
-    fn process_messages(&mut self) -> Result<(), PeerError> {
+    fn process_messages(
+        &mut self,
+        stream: &mut impl Write,
+        write_budget: &mut usize,
+    ) -> Result<(), PeerError> {
         let now = Instant::now();
         let mut inbound = self
             .inbound
             .take()
             .ok_or(PeerError::InvalidHandshakeState)?;
         let result = (|| {
-            while !self.wants_write() {
+            while self.fill_output(stream, write_budget)? {
                 if self.packet_size.is_none() {
                     let length_end = self.read_position + bip324::NUM_LENGTH_BYTES;
                     let Some(length) = self.read_buffer.get(self.read_position..length_end) else {
@@ -1453,91 +1528,109 @@ impl Peer {
     }
 
     fn on_writable(&mut self, stream: &mut TcpStream) -> Result<(), PeerError> {
-        let mut bytes_written = 0;
-        while bytes_written < MAX_WRITE_BYTES_PER_EVENT {
-            if self.write_position == self.write_buffer.len() {
-                self.write_buffer.clear();
-                self.write_position = 0;
-                if let Some(response) = self.next_get_data_response()? {
-                    self.send_message(response)?;
-                } else if let Some(hash) = self.pending_announcement.take() {
-                    self.send_message(NetworkMessage::Inv(vec![Inventory::Block(hash)]))?;
-                } else {
-                    // Readiness may have already delivered the next request into
-                    // read_buffer. Resume it without waiting for another read edge.
-                    self.process_input()?;
-                    if self.write_buffer.is_empty() {
-                        if self.wants_write() {
-                            continue;
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            let end = self
-                .write_buffer
-                .len()
-                .min(self.write_position + MAX_WRITE_BYTES_PER_EVENT - bytes_written);
-            match stream.write(&self.write_buffer[self.write_position..end]) {
+        // Resume buffered requests as well as partial output; no new read edge
+        // is required when backpressure is relieved.
+        let mut write_budget = MAX_WRITE_BYTES_PER_EVENT;
+        self.process_input(stream, &mut write_budget)
+    }
+
+    /// Writes only the unsent suffix. A blocked socket disables further write
+    /// attempts for this event, but request processing can still fill the buffer.
+    fn flush_output(
+        &mut self,
+        stream: &mut impl Write,
+        write_budget: &mut usize,
+    ) -> Result<(), PeerError> {
+        while !self.write_buffer.is_empty() && *write_budget > 0 {
+            match self.write_buffer.write(stream, *write_budget) {
                 Ok(0) => return Err(PeerError::Disconnected),
                 Ok(written) => {
-                    self.write_position += written;
-                    bytes_written += written;
+                    *write_budget -= written;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    *write_budget = 0;
+                    break;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        // A batch can end exactly at the byte budget with another encrypted
-        // request already buffered. Keep writable interest to resume that input.
-        if self.write_position == self.write_buffer.len() && !self.wants_write() {
-            self.process_input()?;
-        }
         Ok(())
     }
 
+    /// Fits whole packets using their actual encoded lengths. Retain the next
+    /// payload on backpressure: never advance its cipher or fetch it again.
+    fn fill_output(
+        &mut self,
+        stream: &mut impl Write,
+        write_budget: &mut usize,
+    ) -> Result<bool, PeerError> {
+        loop {
+            if self.write_buffer.len() >= WRITE_FLUSH_THRESHOLD {
+                self.flush_output(stream, write_budget)?;
+            }
+            if let Some(payload) = self.pending_payloads.front() {
+                let packet_size = OutboundCipher::encryption_buffer_len(payload.len());
+                if packet_size > MAX_WRITE_BUFFER_SIZE - self.write_buffer.len() {
+                    // Even a small queued prefix can prevent a large response
+                    // from fitting. Try it before applying backpressure.
+                    self.flush_output(stream, write_budget)?;
+                    if packet_size > MAX_WRITE_BUFFER_SIZE - self.write_buffer.len() {
+                        return Ok(false);
+                    }
+                }
+                let payload = self.pending_payloads.pop_front().unwrap();
+                self.encrypt_payload(&payload)?;
+            } else if self.write_buffer.len() == MAX_WRITE_BUFFER_SIZE {
+                return Ok(false);
+            } else if let Some(response) = self.next_get_data_response()? {
+                self.send_message(response)?;
+            } else if let Some(hash) = self.pending_announcement.take() {
+                self.send_message(NetworkMessage::Inv(vec![Inventory::Block(hash)]))?;
+            } else {
+                return Ok(true);
+            }
+        }
+    }
+
     fn wants_write(&self) -> bool {
-        self.write_position < self.write_buffer.len()
+        !self.write_buffer.is_empty()
+            || !self.pending_payloads.is_empty()
             || !self.pending_inventory.is_empty()
             || self.pending_announcement.is_some()
     }
 
-    fn send_message(&mut self, message: NetworkMessage) -> Result<(), PeerError> {
-        let payload = V2Codec::encode(&V2Message::Bitcoin(message))?;
-        self.send_payload(&payload)
+    fn read_paused(&self) -> bool {
+        self.is_established()
+            && (!self.pending_payloads.is_empty()
+                || !self.pending_inventory.is_empty()
+                || self.write_buffer.len() == MAX_WRITE_BUFFER_SIZE)
     }
 
-    /// Encrypts and queues one outbound payload without exceeding the per-peer
-    /// pending-output budget.
-    fn send_payload(&mut self, payload: &[u8]) -> Result<(), PeerError> {
+    fn send_message(&mut self, message: NetworkMessage) -> Result<(), PeerError> {
+        let payload = V2Codec::encode(&V2Message::Bitcoin(message))?;
+        self.send_payload(payload)
+    }
+
+    /// Stage only the current request's response(s). The dispatcher drains these
+    /// before accepting another request, bounding plaintext to one packet plus
+    /// verack for the two-message version response.
+    fn send_payload(&mut self, payload: Vec<u8>) -> Result<(), PeerError> {
         if payload.len() > MAX_PACKET_SIZE {
             return Err(PeerError::MessageTooLarge(payload.len()));
         }
-        let packet_size = OutboundCipher::encryption_buffer_len(payload.len());
-        let pending = self.write_buffer.len() - self.write_position;
-        if pending.saturating_add(packet_size) > MAX_WRITE_BUFFER_SIZE {
-            return Err(PeerError::WriteBufferFull);
-        }
-        if self.write_position > 0 {
-            let remaining = self.write_buffer.len() - self.write_position;
-            self.write_buffer.copy_within(self.write_position.., 0);
-            self.write_buffer.truncate(remaining);
-            self.write_position = 0;
-        }
+        self.pending_payloads.push_back(payload);
+        Ok(())
+    }
 
+    /// Called only after fill_output has reserved space for the whole packet.
+    fn encrypt_payload(&mut self, payload: &[u8]) -> Result<(), PeerError> {
         let outbound = self
             .outbound
             .as_mut()
             .ok_or(PeerError::HandshakeIncomplete)?;
-        let start = self.write_buffer.len();
-        self.write_buffer.resize(start + packet_size, 0);
-        outbound.encrypt(
-            payload,
-            &mut self.write_buffer[start..],
-            PacketType::Genuine,
-            None,
-        )?;
+        let packet = outbound.encrypt_to_vec(payload, PacketType::Genuine, None);
+        self.write_buffer.push(packet);
         Ok(())
     }
 
@@ -1610,7 +1703,7 @@ impl Peer {
         Ok(())
     }
 
-    /// Load only the next response, after the preceding encrypted output drains.
+    /// Load only the next response; never materialize the whole getdata batch.
     fn next_get_data_response(&mut self) -> Result<Option<NetworkMessage>, PeerError> {
         let Some(item) = self.pending_inventory.pop_front() else {
             return Ok(None);
@@ -1685,7 +1778,7 @@ impl Peer {
             },
         };
         let payload = V2Codec::encode(&V2Message::UtreexoProof(proof))?;
-        self.send_payload(&payload)
+        self.send_payload(payload)
     }
 
     fn send_proof_not_found(&mut self, block_hash: BlockHash) -> Result<(), PeerError> {
@@ -2248,7 +2341,6 @@ enum PeerError {
     TooManyHandshakePackets(usize),
     TrailingPayload(usize),
     UserAgentTooLong(usize),
-    WriteBufferFull,
 }
 
 impl Display for PeerError {
@@ -2301,7 +2393,6 @@ impl Display for PeerError {
             Self::UserAgentTooLong(bytes) => {
                 write!(formatter, "version user agent is too long: {bytes} bytes")
             }
-            Self::WriteBufferFull => formatter.write_str("peer write buffer is full"),
         }
     }
 }
@@ -3014,6 +3105,309 @@ mod tests {
         println!("BIP324: served 1024 pipelined blocks, stripped witnesses, enforced the window, and answered ping");
         drop(protocol);
         drop(context);
+        std::fs::remove_dir_all(storage).unwrap();
+    }
+
+    fn connected_peer(
+        context: WorkerContext,
+    ) -> (
+        Peer,
+        TcpStream,
+        Protocol<BufReader<std::net::TcpStream>, std::net::TcpStream>,
+    ) {
+        let (client, mut stream, _) = tcp_pair();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = Peer::new(context).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !peer.is_established() {
+                peer.on_writable(&mut stream).unwrap();
+                peer.on_readable(&mut stream).unwrap();
+                assert!(Instant::now() < deadline, "handshake timed out");
+                std::thread::yield_now();
+            }
+            peer.on_writable(&mut stream).unwrap();
+            (peer, stream)
+        });
+        let protocol = Protocol::new(
+            Magic::REGTEST.to_bytes(),
+            Role::Initiator,
+            None,
+            None,
+            BufReader::new(client.try_clone().unwrap()),
+            client,
+        )
+        .unwrap();
+        let (peer, stream) = server.join().unwrap();
+        (peer, stream, protocol)
+    }
+
+    #[test]
+    fn readable_peer_answers_pipelined_requests_without_a_write_event() {
+        let storage = recent_block_test_storage("read-loop-output");
+        let (mut peer, mut stream, mut protocol) = connected_peer(test_worker_context(&storage));
+        for nonce in [41, 42] {
+            protocol
+                .write(&Payload::genuine(
+                    V2Codec::encode(&V2Message::Bitcoin(NetworkMessage::Ping(nonce))).unwrap(),
+                ))
+                .unwrap();
+        }
+        // Only service readable events: responses must be attempted in the read loop.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while peer.rate_limiter.messages < 2 && Instant::now() < deadline {
+            peer.on_readable(&mut stream).unwrap();
+            std::thread::yield_now();
+        }
+        for nonce in [41, 42] {
+            let response = protocol.read().expect("pong from the read loop");
+            assert_eq!(response.contents()[0], 19);
+            assert_eq!(
+                deserialize::<u64>(&response.contents()[1..]).unwrap(),
+                nonce
+            );
+        }
+        drop(peer);
+        drop(protocol);
+        std::fs::remove_dir_all(storage).unwrap();
+    }
+
+    struct BackpressuredWriter {
+        bytes: Vec<u8>,
+        remaining: usize,
+        interrupt: bool,
+    }
+
+    impl Write for BackpressuredWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.write_vectored(&[IoSlice::new(bytes)])
+        }
+
+        fn write_vectored(&mut self, slices: &[IoSlice<'_>]) -> std::io::Result<usize> {
+            if std::mem::take(&mut self.interrupt) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            if self.remaining == 0 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let mut written = 0;
+            let limit = self.remaining.min(8_192);
+            for slice in slices {
+                let len = slice.len().min(limit - written);
+                self.bytes.extend_from_slice(&slice[..len]);
+                written += len;
+                if written == limit {
+                    break;
+                }
+            }
+            self.remaining -= written;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn packet_ring_resumes_vectored_writes_across_boundaries() {
+        let mut buffer = WriteBuffer::default();
+        let mut expected = Vec::new();
+        for value in 0..70 {
+            let packet = vec![value; 3];
+            expected.extend_from_slice(&packet);
+            buffer.push(packet);
+        }
+        let mut writer = BackpressuredWriter {
+            bytes: Vec::new(),
+            remaining: 5,
+            interrupt: false,
+        };
+        assert_eq!(buffer.write(&mut writer, 100).unwrap(), 5);
+        assert_eq!(buffer.len(), expected.len() - 5);
+        assert_eq!(
+            buffer.write(&mut writer, 100).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        // Enqueue after consuming one packet and part of the next.
+        buffer.push(vec![99; 7]);
+        expected.extend_from_slice(&[99; 7]);
+        writer.remaining = usize::MAX;
+        // More packets than a single writev call can address, with a partial front.
+        assert_eq!(buffer.write(&mut writer, 1_000).unwrap(), 1 + 63 * 3);
+        while !buffer.is_empty() {
+            let before = writer.bytes.len();
+            buffer.write(&mut writer, 7).unwrap();
+            assert!(writer.bytes.len() - before <= 7);
+        }
+        assert_eq!(writer.bytes, expected);
+        assert_eq!(buffer.len(), 0);
+        // Reuse the emptied ring without retaining the old front offset.
+        buffer.push(vec![100; 2]);
+        buffer.write(&mut writer, 2).unwrap();
+        expected.extend_from_slice(&[100; 2]);
+        assert_eq!(writer.bytes, expected);
+    }
+
+    fn decrypt_response(inbound: &mut InboundCipher, bytes: &mut &[u8]) -> Vec<u8> {
+        let (length, rest) = bytes.split_at(bip324::NUM_LENGTH_BYTES);
+        let size = inbound.decrypt_packet_len(length.try_into().unwrap());
+        let (packet, rest) = rest.split_at(size);
+        let mut packet = packet.to_vec();
+        let (packet_type, plaintext) = inbound.decrypt_in_place(&mut packet, None).unwrap();
+        assert_eq!(packet_type, PacketType::Genuine);
+        *bytes = rest;
+        plaintext[1..].to_vec()
+    }
+
+    #[test]
+    fn partial_writes_retain_proofs_and_resume_buffered_requests() {
+        let storage = recent_block_test_storage("proof-backpressure");
+        let context = test_worker_context(&storage);
+        let block_hash = BlockHash::from_byte_array([42; 32]);
+        let stored_proof = BatchProof {
+            targets: vec![VarInt(7)],
+            hashes: vec![BlockHash::from_byte_array([17; 32]); 50_000],
+        };
+        let ProofBackend::CompactProofs { proofs, leaves } = &context.proof_backend;
+        let index = BlockIndex {
+            leaf_data: leaves.append(&[]).unwrap(),
+            proof: Some(ProofIndex {
+                file: proofs.append(&stored_proof).unwrap(),
+                forest_rows: 63,
+            }),
+        };
+        context.proof_index.append(index, block_hash).unwrap();
+        let expected = V2Codec::encode(&V2Message::UtreexoProof(UtreexoProof {
+            block_hash,
+            proof_hashes: stored_proof.hashes,
+            target_locations: stored_proof.targets,
+            leaf_data: Vec::new(),
+        }))
+        .unwrap();
+        let (mut peer, _stream, protocol) = connected_peer(context);
+        let (reader, writer) = protocol.into_split();
+        let (mut inbound, _reader) = reader.into_inner();
+        let (mut outbound, _writer) = writer.into_inner();
+        let request = V2Codec::encode(&V2Message::GetUtreexoProof(GetUtreexoProof {
+            block_hash,
+            request_mask: 7,
+            proof_bitmap: Vec::new(),
+            leaf_bitmap: Vec::new(),
+        }))
+        .unwrap();
+        for _ in 0..3 {
+            peer.read_buffer
+                .extend(outbound.encrypt_to_vec(&request, PacketType::Genuine, None));
+        }
+        let ping = V2Codec::encode(&V2Message::Bitcoin(NetworkMessage::Ping(73))).unwrap();
+        peer.read_buffer
+            .extend(outbound.encrypt_to_vec(&ping, PacketType::Genuine, None));
+        let mut writer = BackpressuredWriter {
+            bytes: Vec::new(),
+            remaining: 17,
+            interrupt: true,
+        };
+        let mut budget = MAX_WRITE_BYTES_PER_EVENT;
+        peer.process_input(&mut writer, &mut budget).unwrap();
+        assert_eq!(writer.bytes.len(), 17, "stopped inside the first proof");
+        assert_eq!(
+            peer.rate_limiter.messages, 3,
+            "kept serving after WouldBlock"
+        );
+        assert!(peer.read_paused());
+        assert!(peer.write_buffer.len() <= MAX_WRITE_BUFFER_SIZE);
+        assert_eq!(peer.pending_payloads.front().unwrap(), &expected);
+        assert_eq!(peer.pending_payloads.len(), 1);
+
+        writer.remaining = usize::MAX;
+        while peer.wants_write() {
+            let before = writer.bytes.len();
+            let mut budget = MAX_WRITE_BYTES_PER_EVENT;
+            peer.process_input(&mut writer, &mut budget).unwrap();
+            assert!(writer.bytes.len() - before <= MAX_WRITE_BYTES_PER_EVENT);
+            assert!(peer.write_buffer.len() <= MAX_WRITE_BUFFER_SIZE);
+        }
+        assert!(!peer.read_paused());
+        let mut bytes = writer.bytes.as_slice();
+        for _ in 0..3 {
+            assert_eq!(decrypt_response(&mut inbound, &mut bytes), expected);
+        }
+        let pong = decrypt_response(&mut inbound, &mut bytes);
+        assert_eq!(pong[0], 19);
+        assert_eq!(deserialize::<u64>(&pong[1..]).unwrap(), 73);
+        assert!(bytes.is_empty(), "no duplicated or trailing ciphertext");
+        drop(peer);
+        std::fs::remove_dir_all(storage).unwrap();
+    }
+
+    #[test]
+    fn exact_output_cap_preserves_both_version_responses() {
+        let storage = recent_block_test_storage("version-backpressure");
+        let context = test_worker_context(&storage);
+        context.proof_index.update_height(0).unwrap();
+        let (mut peer, stream, protocol) = connected_peer(context);
+        let (reader, writer) = protocol.into_split();
+        let (mut inbound, _reader) = reader.into_inner();
+        let (mut outbound, _writer) = writer.into_inner();
+        let address =
+            bitcoin::p2p::address::Address::new(&stream.local_addr().unwrap(), ServiceFlags::NONE);
+        let version = VersionMessage {
+            version: 70016,
+            services: ServiceFlags::P2P_V2,
+            timestamp: 0,
+            receiver: address.clone(),
+            sender: address,
+            nonce: 42,
+            user_agent: "/backpressure/".to_string(),
+            start_height: 0,
+            relay: false,
+        };
+        let request =
+            V2Codec::encode(&V2Message::Bitcoin(NetworkMessage::Version(version))).unwrap();
+        peer.read_buffer
+            .extend(outbound.encrypt_to_vec(&request, PacketType::Genuine, None));
+        let payload = vec![0x42; MAX_PACKET_SIZE];
+        peer.send_payload(payload.clone()).unwrap();
+        let mut writer = BackpressuredWriter {
+            bytes: Vec::new(),
+            remaining: 0,
+            interrupt: false,
+        };
+        let mut budget = MAX_WRITE_BYTES_PER_EVENT;
+        peer.process_input(&mut writer, &mut budget).unwrap();
+        assert_eq!(peer.write_buffer.len(), MAX_WRITE_BUFFER_SIZE);
+        assert_eq!(peer.rate_limiter.messages, 0, "full buffer pauses input");
+
+        // Free just one byte: neither version nor verack fits. Both must survive.
+        writer.remaining = 1;
+        let mut budget = MAX_WRITE_BYTES_PER_EVENT;
+        peer.process_input(&mut writer, &mut budget).unwrap();
+        assert_eq!(peer.pending_payloads.len(), 2);
+        assert!(peer.read_paused());
+        writer.remaining = usize::MAX;
+        while peer.wants_write() {
+            let mut budget = MAX_WRITE_BYTES_PER_EVENT;
+            peer.process_input(&mut writer, &mut budget).unwrap();
+        }
+        let mut bytes = writer.bytes.as_slice();
+        assert_eq!(decrypt_response(&mut inbound, &mut bytes), payload);
+        let response = decrypt_response(&mut inbound, &mut bytes);
+        let V2Message::Bitcoin(NetworkMessage::Version(version)) =
+            V2Codec::decode(&response).unwrap()
+        else {
+            panic!("missing version response");
+        };
+        assert_eq!(version.nonce, 142);
+        let response = decrypt_response(&mut inbound, &mut bytes);
+        assert_eq!(
+            V2Codec::decode(&response).unwrap(),
+            V2Message::Bitcoin(NetworkMessage::Verack)
+        );
+        assert!(bytes.is_empty());
+        drop(peer);
         std::fs::remove_dir_all(storage).unwrap();
     }
 

@@ -515,6 +515,29 @@ Steady state also starts a P2PV2-only BIP183 proof server on `P2P_HOST`/`P2P_POR
 The `bip324` transport performs the responder handshake and encrypts every packet after it.
 There is no P2PV1 parser or fallback.
 
+Each peer queues encrypted packets in a `VecDeque` ring of contiguous packet buffers.
+Partial and vectored socket writes advance the front packet's offset and release completed
+packets; they never compact or copy unsent ciphertext. Contiguous packets match `bip324`'s
+encryption API without requiring a copy when the ring wraps.
+
+Request processing continues while the next complete response fits the 4,000,034-byte
+unsent-ciphertext budget. Capacity uses the actual encoded response size, including
+BIP324 overhead and any proof field selection, rather than reserving a maximum-sized packet
+for every request. A response that does not fit remains staged, unencrypted, until capacity
+is available. Only that response (plus `verack` for a version reply) is staged; subsequent
+requests remain unread. Proofs are loaded and encoded once, not fetched again on write
+readiness. A `getdata` batch likewise materializes one response at a time.
+
+The message loop attempts nonblocking writes once 64 KiB is queued, and flushes smaller
+tails before returning. After `WouldBlock`, it continues filling available output capacity
+without retrying the socket in that callback. Read and write work retain their separate
+256 KiB per-callback budgets. Writable readiness resumes both deferred responses and
+already-buffered requests without requiring another read event.
+
+The byte budget counts unsent ciphertext, not total resident allocations: a partially sent
+packet retains its consumed prefix until completion, and the staged plaintext response is
+separate. Both are bounded by the maximum packet size.
+
 The version handshake advertises `NODE_WITNESS`, `NODE_P2P_V2` and `NODE_UTREEXO`. It does not
 advertise `NODE_NETWORK` or `NODE_NETWORK_LIMITED`, and block `getdata` requests are not
 served. Clients must get blocks from a separate Bitcoin peer.

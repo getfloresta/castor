@@ -2368,7 +2368,7 @@ mod tests {
                 let hash = fixture.chain.get_block_hash(height).unwrap();
                 assert_eq!(notifications.try_recv().unwrap(), hash);
                 assert!(proofs
-                    .get(&index.get_index(hash).unwrap().unwrap())
+                    .get(&index.get_index(hash).unwrap().unwrap().proof.unwrap().file)
                     .is_some());
             }
             drop(prover);
