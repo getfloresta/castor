@@ -171,6 +171,10 @@ disconnected.
 - **Durability.** Castor writes its state to disk in batches of 100 blocks. Graceful shutdown
   flushes all pending work. Recovering from a hard kill or power loss during a database write
   is not guaranteed.
+- **RPC outages.** Bitcoin Core reads make at most five attempts, waiting 1, 2, 4 and 8 seconds
+  between failures (in addition to request timeouts). If the prover exhausts those attempts,
+  it flushes completed work and writes the clean-shutdown marker before exiting with an error.
+  The next start skips forest journal replay unless the shutdown flush itself failed.
 - **Upgrades.** Keep `forest.journal`, `forest.journal.published` and any
   `forest.journal.forest-rows` together, and don't downgrade to an older binary. Leaf maps and
   header indexes from older versions are incompatible and must be rebuilt.

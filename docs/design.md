@@ -401,14 +401,21 @@ from the canonical header index or Core.
 - **Explicit sync and graceful shutdown** also publish partial windows and wait for them to be
   applied. Shutdown writes the clean marker only after all accepted work and all storage are
   synced.
+- **Exhausted Bitcoin Core RPC retries** use the same graceful-shutdown path: publish the
+  completed partial window, drain persistence, and sync storage before writing the clean
+  marker. Each read gets five attempts with 1, 2, 4 and 8 second backoffs. The original RPC
+  error is retained and the process exits nonzero even when storage shuts down cleanly.
+  A persistence failure during this flush leaves recovery required. Startup recovery errors
+  are not marked clean, since recovery may still be incomplete.
 - **Capacity growth and position repair** sync explicitly before their ordered worker
   operations.
 - **Reorgs**:
+  A failed active-tip hash lookup propagates as an RPC error, not evidence of a reorg.
   1. drain the work already submitted,
   2. discard the entire unpublished tail,
   3. roll back published orphan blocks, and
   4. reprove any discarded blocks that are still on the active chain.
-- **An ordinary drop or an error** never submits a partial window.
+- **An ordinary drop or a non-RPC error** never submits a partial window.
 
 All flushes and durable-store writes happen on background workers. The prover itself only writes
 unsynced journal records, although buffered writes can still hit kernel writeback stalls.
