@@ -7,9 +7,9 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::Context;
-use anyhow::Ok;
 use anyhow::Result;
 use bitcoin::block;
 use bitcoin::block::Header;
@@ -157,46 +157,91 @@ pub trait Blockchain: Send + Sync {
     fn get_raw_transaction_info(&self, txid: &Txid) -> Result<TransactionInfo>;
 }
 
+// Client is defined upstream, so keep its retry methods in a private extension trait.
+trait RpcRetry {
+    // These requests are reads, so retrying them is safe. Preserve the final RPC
+    // error so the prover can distinguish upstream failure from local corruption.
+    fn retry_rpc<T>(
+        &self,
+        method: &str,
+        call: impl FnMut() -> bitcoincore_rpc::Result<T>,
+    ) -> Result<T> {
+        self.retry_rpc_with_wait(method, call, std::thread::sleep)
+    }
+
+    fn retry_rpc_with_wait<T>(
+        &self,
+        method: &str,
+        mut call: impl FnMut() -> bitcoincore_rpc::Result<T>,
+        mut wait: impl FnMut(Duration),
+    ) -> Result<T> {
+        const ATTEMPTS: u32 = 5;
+        for attempt in 1..=ATTEMPTS {
+            match call() {
+                Ok(value) => return Ok(value),
+                Err(error) if attempt == ATTEMPTS => {
+                    return Err(error)
+                        .with_context(|| format!("RPC {method} failed after {ATTEMPTS} attempts"));
+                }
+                Err(error) => {
+                    let delay = Duration::from_secs(1 << (attempt - 1));
+                    log::warn!(
+                        "RPC {method} attempt {attempt}/{ATTEMPTS} failed: {error}; retrying in {delay:?}"
+                    );
+                    wait(delay);
+                }
+            }
+        }
+        unreachable!("the final attempt always returns")
+    }
+}
+
+impl RpcRetry for Client {}
+
 impl Blockchain for Client {
     fn get_block(&self, block_hash: BlockHash) -> Result<Block> {
-        Ok(<Self as RpcApi>::get_block(self, &block_hash)?)
+        self.retry_rpc("getblock", || {
+            <Self as RpcApi>::get_block(self, &block_hash)
+        })
     }
 
     fn get_block_with_prevouts(&self, block_hash: BlockHash) -> Result<BlockWithPrevouts> {
-        let response: RpcBlockV3 = self.call(
-            "getblock",
-            &[
-                serde_json::json!(block_hash.to_string()),
-                serde_json::json!(3),
-            ],
-        )?;
+        let args = [
+            serde_json::json!(block_hash.to_string()),
+            serde_json::json!(3),
+        ];
+        let response = self.retry_rpc("getblock", || self.call("getblock", &args))?;
         decode_block_with_prevouts(response, block_hash)
     }
 
     fn get_block_hash(&self, height: u64) -> Result<BlockHash> {
-        Ok(<Self as RpcApi>::get_block_hash(self, height)?)
+        self.retry_rpc("getblockhash", || {
+            <Self as RpcApi>::get_block_hash(self, height)
+        })
     }
 
     fn get_block_height(&self, block_hash: BlockHash) -> Result<u32> {
-        let info = self.get_block_info(&block_hash)?;
+        let info = self.retry_rpc("getblock", || self.get_block_info(&block_hash))?;
         Ok(info.height as u32)
     }
 
     fn get_block_header(&self, block_hash: BlockHash) -> Result<Header> {
-        Ok(<Self as RpcApi>::get_block_header(self, &block_hash)?)
+        self.retry_rpc("getblockheader", || {
+            <Self as RpcApi>::get_block_header(self, &block_hash)
+        })
     }
 
     fn get_block_count(&self) -> Result<u64> {
-        Ok(<Self as RpcApi>::get_block_count(self)?)
+        self.retry_rpc("getblockcount", || <Self as RpcApi>::get_block_count(self))
     }
 
     fn get_raw_transaction_info(&self, txid: &Txid) -> Result<TransactionInfo> {
         // Deserialize only the fields steady state needs. Bitcoin Core may add new verbose
         // script classifications before bitcoincore-rpc-json learns their enum variants.
-        let value: serde_json::Value = self.call(
-            "getrawtransaction",
-            &[serde_json::json!(txid.to_string()), serde_json::json!(true)],
-        )?;
+        let args = [serde_json::json!(txid.to_string()), serde_json::json!(true)];
+        let value: serde_json::Value = self.retry_rpc("getrawtransaction", || {
+            self.call("getrawtransaction", &args)
+        })?;
         let transaction_hex = value
             .get("hex")
             .and_then(serde_json::Value::as_str)
@@ -303,6 +348,64 @@ mod tests {
     use bitcoin::Witness;
 
     use super::*;
+
+    #[test]
+    fn rpc_retries_stop_on_success_including_the_last_attempt() {
+        let client = Client::new("http://127.0.0.1:8332", bitcoincore_rpc::Auth::None).unwrap();
+        for success_at in [1, 3, 5] {
+            let mut attempts = 0;
+            let mut delays = Vec::new();
+            let height = client
+                .retry_rpc_with_wait(
+                    "getblockcount",
+                    || {
+                        attempts += 1;
+                        if attempts < success_at {
+                            Err(bitcoincore_rpc::Error::Io(
+                                std::io::ErrorKind::ConnectionReset.into(),
+                            ))
+                        } else {
+                            Ok(840_000u64)
+                        }
+                    },
+                    |delay| delays.push(delay),
+                )
+                .unwrap();
+            assert_eq!(height, 840_000);
+            assert_eq!(attempts, success_at);
+            assert_eq!(
+                delays,
+                (0..success_at - 1)
+                    .map(|retry| Duration::from_secs(1 << retry))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_exhaustion_preserves_the_last_error_without_a_final_sleep() {
+        let client = Client::new("http://127.0.0.1:8332", bitcoincore_rpc::Auth::None).unwrap();
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let error = client
+            .retry_rpc_with_wait::<()>(
+                "getblockcount",
+                || {
+                    attempts += 1;
+                    Err(bitcoincore_rpc::Error::ReturnedError(format!(
+                        "failure {attempts}"
+                    )))
+                },
+                |delay| delays.push(delay),
+            )
+            .unwrap_err();
+        assert_eq!(attempts, 5);
+        assert_eq!(delays, [1, 2, 4, 8].map(Duration::from_secs));
+        assert!(matches!(
+            error.downcast_ref::<bitcoincore_rpc::Error>(),
+            Some(bitcoincore_rpc::Error::ReturnedError(message)) if message == "failure 5"
+        ));
+    }
 
     #[test]
     fn decodes_verbosity_three_block_and_prevouts() {
