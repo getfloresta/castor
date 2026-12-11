@@ -129,7 +129,7 @@ const READ_BUFFER_SIZE: usize = 64 * 1_024;
 const MAX_READ_BYTES_PER_EVENT: usize = 256 * 1_024;
 /// Bound output work even when the socket can accept an entire getdata batch.
 const MAX_WRITE_BYTES_PER_EVENT: usize = 256 * 1_024;
-const MAX_PACKET_SIZE: usize = 4_000_014;
+const MAX_PACKET_SIZE: usize = 5_000_014;
 /// Largest inbound encrypted packet accepted by the request server.
 const MAX_INBOUND_PACKET_SIZE: usize = 256 * 1_024;
 /// Per-peer encrypted output cap, sized for exactly one maximum Bitcoin packet.
